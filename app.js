@@ -24,6 +24,7 @@ const home = { n: 2, name: '' };
 function save() {
   if (!S) return;
   S.updated = Date.now();
+  poolMemo = null;
   saves[S.id] = S;
   const ok = LS.set('fc26cc.saves', saves);
   LS.set('fc26cc.current', S.id);
@@ -83,6 +84,18 @@ async function fetchTeam(name) {
   return { list };
 }
 function slim(p) { return { id: 'p' + p.ID, n: p.Name, o: +p.OVR || 50, p: p.Position || 'CM', a: +p.Age || 25, nat: p.Nation || '', team0: p.Team || '' }; }
+const CACHE_N = 'fc26cc.nation.v1.';
+async function fetchNation(n) {
+  const r = await fetch(`${D.api}/nation/${encodeURIComponent(n)}/M`);
+  if (r.status === 429) throw Object.assign(new Error('rate'), { rate: true });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json();
+  const min = D.eliteMin || 75;
+  const list = (Array.isArray(j) ? j : []).filter(p => (p.GENDER || 'M') === 'M' && (+p.OVR || 0) >= min && p.Team && !/icon|hero/i.test(p.Team + ' ' + (p.League || ''))).map(slim);
+  LS.set(CACHE_N + n, list);
+  return list;
+}
 async function searchName(q) {
   const r = await fetch(`${D.api}/player/name/${encodeURIComponent(q)}`);
   if (r.status === 429) throw Object.assign(new Error('rate'), { rate: true });
@@ -172,36 +185,112 @@ function genCpu() {
   const max = +S.settings.cpuMax;
   if (max <= 0) return;
   const taken = new Set();
+  const pp = poolPlayers(), pr = poolMemo.ratings;
   for (const buyer of shuffle(cpu)) {
     const k = rint(1, max);
     for (let i = 0; i < k; i++) {
       const r = rating(buyer), need = weakestGroup(buyer);
-      const cands = allPlayers().filter(p => p.t !== buyer && !isHuman(p.t) && !taken.has(p.id) && group(p.p) === need && p.o >= r - 2 && p.o <= r + 6 && rating(p.t) <= r + 3 && squad(p.t).length > 18)
+      const R = {}, N = {};
+      S.teams.forEach(t => { R[t] = rating(t); N[t] = squad(t).length; });
+      const fit = p => !taken.has(p.id) && group(p.p) === need && p.o >= r - 2 && p.o <= r + 6;
+      const inLeague = allPlayers().filter(p => p.t !== buyer && !isHuman(p.t) && R[p.t] <= r + 3 && N[p.t] > 18 && fit(p));
+      const outside = pp.filter(p => (pr[p.t] || 0) <= r + 4 && fit(p));
+      const cands = [...inLeague, ...outside]
         .map(p => ({ p, fee: roundM(value(p) * rnd(0.95, 1.25)) }))
         .filter(c => c.fee <= (S.budgets[buyer] || 0))
         .sort((a, b) => b.p.o - a.p.o);
       if (!cands.length) continue;
-      const c = cands[rint(0, Math.min(5, cands.length) - 1)];
+      const c = cands[rint(0, Math.min(12, cands.length) - 1)];
       taken.add(c.p.id);
-      const from = move(c.p, buyer, c.fee);
-      logTx('cpu', c.p, from, buyer, c.fee);
+      let p = c.p;
+      if (p.pool) { const { pool, ...rest } = p; S.players[p.id] = rest; p = S.players[p.id]; }
+      const from = move(p, buyer, c.fee);
+      const e = logTx('cpu', p, from, buyer, c.fee);
+      if (c.p.pool) e.fromOutside = true;
     }
   }
+  poolMemo = null;
 }
 function genOffers() {
   S.offers = {};
   const cpu = S.teams.filter(t => !isHuman(t));
+  poolPlayers();
+  const pr = poolMemo.ratings;
   for (const h of S.humans) {
     const n = rint(+S.settings.offersMin, +S.settings.offersMax);
     const list = [];
     for (const p of shuffle(squad(h.team)).slice(0, n)) {
       const fee = roundM(value(p) * rnd(0.85, 1.35));
+      const outside = Object.keys(pr).filter(c => pr[c] >= p.o - 5 && pr[c] <= p.o + 8);
       const buyers = cpu.filter(t => (S.budgets[t] || 0) >= fee);
-      if (!buyers.length) continue;
-      list.push({ id: 'o' + p.id, pid: p.id, buyer: shuffle(buyers)[0], fee, status: 'open' });
+      const pickOutside = outside.length && (!buyers.length || Math.random() < 0.4);
+      if (!pickOutside && !buyers.length) continue;
+      list.push({ id: 'o' + p.id, pid: p.id, buyer: shuffle(pickOutside ? outside : buyers)[0], fee, status: 'open' });
     }
     S.offers[h.team] = list;
   }
+}
+
+/* ---------- transfer pool: clubs outside the competition ---------- */
+const BAD_K = 'fc26cc.badclubs';
+const hasCache = (t, k = CACHE_V) => { try { return localStorage.getItem(k + t) !== null; } catch (e) { return false; } };
+const BADN_K = 'fc26cc.badnations';
+const poolClubs = () => [...new Set([...Object.values(D.leagues).flatMap(l => l.teams), ...D.presets.superleague.teams, ...(D.poolExtra || []), ...(S.settings.poolAdd || [])])].filter(t => !S.teams.includes(t));
+let poolMemo = null;
+function poolPlayers() {
+  if (poolMemo) return poolMemo.list;
+  const list = [], ratings = {};
+  for (const club of poolClubs()) {
+    const c = LS.get(CACHE_V + club, null);
+    if (!c || !c.length) continue;
+    const top = [...c].sort((a, b) => b.o - a.o).slice(0, 16);
+    ratings[club] = Math.round(top.reduce((s, p) => s + p.o, 0) / top.length * 10) / 10;
+    for (const p of c) if (!S.players[p.id]) list.push({ ...p, t: club, pool: true });
+  }
+  const seen = new Set(list.map(p => p.id));
+  for (const n of D.nations || []) {
+    const c = LS.get(CACHE_N + n, null);
+    if (!c) continue;
+    for (const p of c) if (!seen.has(p.id) && !S.players[p.id] && !S.teams.includes(p.team0)) { seen.add(p.id); list.push({ ...p, t: p.team0, pool: true }); }
+  }
+  poolMemo = { list, ratings };
+  return list;
+}
+const pool = { running: false, pausedUntil: 0 };
+function poolStatus() {
+  const bad = LS.get(BAD_K, []), badN = LS.get(BADN_K, []), c = poolClubs(), n = D.nations || [];
+  const nd = n.filter(x => hasCache(x, CACHE_N) || badN.includes(x)).length, cd = c.filter(t => hasCache(t) || bad.includes(t)).length;
+  return { done: nd + cd, total: n.length + c.length, nd, nt: n.length, cd, ct: c.length };
+}
+function poolText() {
+  const s = poolStatus();
+  return `Transfer pool: ${s.nd} of ${s.nt} countries checked for ${D.eliteMin || 75}+ players, ${s.cd} of ${s.ct} full club squads loaded` + (Date.now() < pool.pausedUntil ? '. The database is busy, so it carries on in a few minutes.' : pool.running ? ', loading more…' : s.done < s.total ? '.' : ', all loaded.');
+}
+async function runPool() {
+  if (pool.running || !S || Date.now() < pool.pausedUntil || loading) return;
+  pool.running = true; notifyPool();
+  try {
+    for (const n of D.nations || []) {
+      if (!S || loading) return;
+      if (hasCache(n, CACHE_N) || LS.get(BADN_K, []).includes(n)) continue;
+      try { const list = await fetchNation(n); if (!list) LS.set(BADN_K, [...LS.get(BADN_K, []), n]); }
+      catch (e) { if (e.rate) { pool.pausedUntil = Date.now() + 5 * 60e3; setTimeout(runPool, 5 * 60e3 + 3000); } return; }
+      poolMemo = null; notifyPool();
+      await sleep(1500);
+    }
+    for (const t of poolClubs()) {
+      if (!S || loading) break;
+      if (hasCache(t) || LS.get(BAD_K, []).includes(t)) continue;
+      try { const { list } = await fetchTeam(t); if (!list) LS.set(BAD_K, [...LS.get(BAD_K, []), t]); }
+      catch (e) { if (e.rate) { pool.pausedUntil = Date.now() + 5 * 60e3; setTimeout(runPool, 5 * 60e3 + 3000); } break; }
+      poolMemo = null; notifyPool();
+      await sleep(1200);
+    }
+  } finally { pool.running = false; poolMemo = null; notifyPool(); }
+}
+function notifyPool() {
+  const el = document.getElementById('poolStat');
+  if (el) el.textContent = poolText();
 }
 
 /* ---------- UI helpers ---------- */
@@ -409,6 +498,7 @@ function renderClubs() {
     return;
   }
   const missing = S.teams.filter(t => S.missing.includes(t));
+  setTimeout(runPool, 500);
   app.innerHTML = `<h2>Your clubs</h2>
   <p class="lead">Starting budgets come from club reputation (average of the best 16 players). Player values use rating, age and position.</p>
   ${missing.length ? `<div class="panel" style="border-color:var(--red)"><p><b class="red">Not found in the FC26 database:</b> ${missing.map(esc).join(', ')}</p><p class="small mute">Go back to Teams, remove them and add them with the exact FC26 name, or retry if it was a connection problem.</p><button id="retryMissing" class="sm">Retry these</button></div>` : ''}
@@ -446,14 +536,27 @@ function renderBudgets() {
 
 /* ---------- 6 CPU transfers ---------- */
 function renderCpu() {
-  if (S.cpuDone !== S.season) { genCpu(); S.cpuDone = S.season; save(); }
+  runPool();
+  if (S.cpuDone !== S.season) {
+    const s = poolStatus();
+    app.innerHTML = `<h2>CPU transfers</h2>
+    <p class="lead">CPU clubs can sign players from their own competition, from every man rated ${D.eliteMin || 75}+ anywhere in FC26, and from full squads at clubs across the top European leagues, Portugal, the Netherlands, Scotland, Turkey, Belgium, Saudi Arabia and MLS. Women's players and Icons are never included.</p>
+    <div class="panel"><p id="poolStat">${esc(poolText())}</p><div class="progress"><i style="width:${s.total ? s.done / s.total * 100 : 100}%"></i></div>
+    <p class="small mute">The pool builds in the background and is saved in this browser, so it only loads once. You can open the window now with what's loaded, or wait for more clubs.</p>
+    <div class="row" style="margin-top:10px"><button class="go" id="genNow">Open the CPU transfer window</button><button id="refresh">Refresh</button></div></div>`;
+    $('#genNow').onclick = () => { genCpu(); S.cpuDone = S.season; save(); renderCpu(); };
+    $('#refresh').onclick = renderCpu;
+    return setNav({ back: () => go(5), next: null, hint: 'Open the window first' });
+  }
   const tx = S.log.filter(e => e.season === S.season && e.kind === 'cpu');
+  const fromOut = tx.filter(e => e.fromOutside).length;
   app.innerHTML = `<h2>CPU transfers</h2>
-  <p class="lead">The CPU clubs have done their business. Make each move in FC26 under Customise → Edit Teams → Transfer Players, and tick it off.</p>
+  <p class="lead">The CPU clubs have done their business${tx.length ? `: ${tx.length} signings, ${fromOut} from clubs outside your competition` : ''}. Make each move in FC26 under Customise → Edit Teams → Transfer Players, and tick it off.</p>
   <div class="row"><label>Max signings per CPU club<select id="cmax">${[0, 1, 2, 3].map(v => `<option${+S.settings.cpuMax === v ? ' selected' : ''}>${v}</option>`).join('')}</select></label><button id="reroll">Redo CPU transfers</button></div>
-  <div class="panel" style="margin-top:14px">${tx.length ? tx.map(txRow).join('') : '<p class="mute">No CPU transfers this window.</p>'}</div>`;
+  <p class="small mute" id="poolStat" style="margin-top:8px">${esc(poolText())}</p>
+  <div class="panel" style="margin-top:10px">${tx.length ? tx.map(txRow).join('') : '<p class="mute">No CPU transfers this window.</p>'}</div>`;
   bindTxRows();
-  const redo = () => { tx.forEach(undoTx); genCpu(); save(); renderCpu(); toast('New CPU window generated'); };
+  const redo = () => { tx.forEach(undoTx); poolMemo = null; genCpu(); save(); renderCpu(); toast('New CPU window generated'); };
   $('#reroll').onclick = redo;
   $('#cmax').onchange = e => { S.settings.cpuMax = +e.target.value; redo(); };
   setNav({ back: () => go(5), next: () => go(7), hint: `${tx.filter(e => e.done).length} of ${tx.length} done in FC26` });
@@ -479,13 +582,14 @@ function renderMine() {
   const offers = (S.offers[t] || []).filter(o => o.status === 'open' && S.players[o.pid] && S.players[o.pid].t === t);
   const mineLog = S.log.filter(e => e.season === S.season && e.kind !== 'cpu' && (e.to === t || e.from === t));
   const q = norm(mine.q);
-  const res = (mine.q || mine.pos || mine.min) ? allPlayers().filter(p => p.t !== t && (!q || norm(p.n).includes(q) || norm(p.t).includes(q)) && (!mine.pos || group(p.p) === mine.pos) && (!mine.min || p.o >= +mine.min)).sort((a, b) => b.o - a.o).slice(0, 60) : [];
+  runPool();
+  const res = (mine.q || mine.pos || mine.min) ? [...allPlayers(), ...poolPlayers()].filter(p => p.t !== t && (!q || norm(p.n).includes(q) || norm(p.t).includes(q)) && (!mine.pos || group(p.p) === mine.pos) && (!mine.min || p.o >= +mine.min)).sort((a, b) => b.o - a.o).slice(0, 60) : [];
   app.innerHTML = `<h2>Your transfers</h2>
   ${S.humans.length > 1 ? `<div class="row" role="tablist">${S.humans.map((x, i) => `<button class="${i === mine.h ? 'go' : ''}" data-tab="${i}">${esc(x.name)}</button>`).join('')}</div>` : ''}
   <div class="clubs">${clubCard(h)}</div>
   <div class="panel" style="margin-top:16px"><h3>Offers for your players</h3><p class="small mute">CPU clubs have bid for ${S.offers[t]?.length || 0} of your players. Accept to cash in, or turn them down.</p>
   ${offers.length ? offers.map(o => { const p = S.players[o.pid]; return `<div class="offer"><div>${ovr(p.o)} <b>${esc(p.n)}</b> <span class="mute">${p.p}, age ${p.a}, value ${money(value(p))}</span><div class="small"><b>${esc(o.buyer)}</b> offer <span class="money">${money(o.fee)}</span></div></div><div class="row"><button class="go sm" data-acc="${o.id}">Accept</button><button class="sm" data-dec="${o.id}">Reject</button></div></div>`; }).join('') : '<p class="mute">No open offers.</p>'}</div>
-  <div class="panel" style="margin-top:16px"><h3>Sign players</h3>
+  <div class="panel" style="margin-top:16px"><h3>Sign players</h3><p class="small mute" id="poolStat">${esc(poolText())}</p>
     <div class="row" style="margin-top:8px"><label class="grow">Search by player or club<input id="q" value="${esc(mine.q)}" placeholder="e.g. Saka, or Brighton"></label>
     <label>Position<select id="pos"><option value="">Any</option>${['GK', 'DEF', 'MID', 'ATT'].map(g => `<option${mine.pos === g ? ' selected' : ''}>${g}</option>`).join('')}</select></label>
     <label>Min OVR<input id="min" type="number" style="width:90px" value="${esc(mine.min)}" inputmode="numeric"></label></div>
@@ -525,9 +629,13 @@ function playerRow(p, mode) {
   return `<div class="res"><div>${ovr(p.o)} <b>${esc(p.n)}</b> <span class="mute small">${p.p}, age ${p.a}, ${esc(mode === 'ext' ? p.team0 : p.t)}</span></div><div class="row"><span class="money">${money(v)}</span>${btn}</div></div>`;
 }
 function playerAction(act, pid, t) {
+  let added = false;
   if (act === 'ext') {
     const p = mine.ext.find(x => x.id === pid);
-    if (!S.players[pid]) S.players[pid] = { ...p, t: '__out' };
+    if (!S.players[pid]) { S.players[pid] = { ...p, t: '__out' }; added = true; }
+  } else if (!S.players[pid]) {
+    const pp = poolPlayers().find(x => x.id === pid);
+    if (pp) { const { pool, ...rest } = pp; S.players[pid] = rest; added = true; }
   }
   const p = S.players[pid];
   if (!p) return;
@@ -541,15 +649,15 @@ function playerAction(act, pid, t) {
   }
   const ask = roundM(v * 1.1);
   const outside = !S.teams.includes(p.t);
-  openModal(`<h3>Sign ${esc(p.n)}</h3><p class="mute">${p.p}, ${p.o} OVR, age ${p.a}, ${esc(outside ? (p.team0 || 'outside club') : p.t)}. Value ${money(v)}.</p>
+  openModal(`<h3>Sign ${esc(p.n)}</h3><p class="mute">${p.p}, ${p.o} OVR, age ${p.a}, ${esc(p.t === '__out' ? (p.team0 || 'outside club') : p.t)}${outside ? ' (outside your competition)' : ''}. Value ${money(v)}.</p>
   <div class="row"><label>Agreed fee (€m)<input id="fee" type="number" step="0.5" value="${ask}" inputmode="decimal"></label><span class="mute">Budget ${money(S.budgets[t])}</span></div>
   <p class="small mute">Asking price is value + 10%. Haggle with each other if you like.</p>
   <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="ghost" id="mx">Cancel</button><button class="go" id="mok">Sign him</button></div>`, el => {
-    el.querySelector('#mx').onclick = () => { if (outside && p.t === '__out' && !S.log.some(e => e.pid === p.id)) delete S.players[p.id]; closeModal(); };
+    el.querySelector('#mx').onclick = () => { if (added && !S.log.some(e => e.pid === p.id)) delete S.players[p.id]; closeModal(); };
     el.querySelector('#mok').onclick = () => {
       const fee = roundM(Math.max(0, +el.querySelector('#fee').value || 0));
       if (fee > (S.budgets[t] || 0)) return toast('Not enough budget');
-      const fromName = outside ? (p.team0 || 'Outside club') : p.t;
+      const fromName = p.t === '__out' ? (p.team0 || 'Outside club') : p.t;
       move(p, t, fee);
       const e = logTx('buy', p, fromName, t, fee); if (outside) e.fromOutside = true;
       closeModal(); save(); renderMine(); toast(`${p.n} signed`);
@@ -705,6 +813,10 @@ function openSettings() {
       <div id="mvList">${S.realMoves.map((m, i) => `<div class="res"><span>${esc(m.name)} → ${esc(m.to)}</span><button class="sm ghost" data-mvdel="${i}">Remove</button></div>`).join('') || '<p class="small mute">None yet.</p>'}</div>
       ${S.realMoves.length && S.loaded.length ? '<button id="mvApply" class="sm" style="margin-top:8px">Apply now to this career</button>' : ''}
     </div>
+    <div class="panel"><h3 style="font-size:19px">Transfer pool</h3><p class="small mute" id="poolStat">${esc(poolText())}</p><p class="small mute">Clubs outside your competition that CPU clubs and you can buy from. Add any FC26 club by its exact name.</p>
+      <div class="row"><label class="grow">Add a club<input id="plN" placeholder="e.g. Olympiacos"></label><button id="plAdd">Add</button><button id="plRun">Load more now</button></div>
+      <div>${(st.poolAdd || []).map((c, i) => `<div class="res"><span>${esc(c)}${LS.get(BAD_K, []).includes(c) ? ' <span class="red small">not found</span>' : ''}</span><button class="sm ghost" data-pldel="${i}">Remove</button></div>`).join('')}</div>
+    </div>
     <div class="panel"><h3 style="font-size:19px">Custom players</h3><p class="small mute">Add a regen, a created player or anyone missing.</p>
       <div class="row"><label class="grow">Name<input id="cpN"></label><label>OVR<input id="cpO" type="number" min="40" max="99" value="70" style="width:80px"></label><label>Pos<select id="cpP">${Object.keys(GROUP).map(p => `<option>${p}</option>`).join('')}</select></label><label>Age<input id="cpA" type="number" min="15" max="45" value="21" style="width:80px"></label><label class="grow">Club<select id="cpT">${S.teams.map(t => `<option>${esc(t)}</option>`).join('')}</select></label><button id="cpAdd">Add</button></div>
       <div>${S.customPlayers.map((c, i) => `<div class="res"><span>${esc(c.n)}, ${c.p}, ${c.o} OVR, age ${c.a}, ${esc(S.players[c.id]?.t || c.t)}</span><button class="sm ghost" data-cpdel="${i}">Remove</button></div>`).join('')}</div>
@@ -726,11 +838,14 @@ function openSettings() {
       S.customPlayers.push(c); S.players[c.id] = { ...c }; save(); openSettings();
     };
     el.querySelectorAll('[data-cpdel]').forEach(b => b.onclick = () => { const c = S.customPlayers.splice(+b.dataset.cpdel, 1)[0]; delete S.players[c.id]; save(); openSettings(); });
+    q('#plAdd').onclick = () => { const n = q('#plN').value.trim(); if (!n) return; st.poolAdd = [...new Set([...(st.poolAdd || []), n])]; LS.set(BAD_K, LS.get(BAD_K, []).filter(x => x !== n)); save(); runPool(); openSettings(); };
+    q('#plRun').onclick = () => { pool.pausedUntil = 0; runPool(); toast('Loading more clubs'); };
+    el.querySelectorAll('[data-pldel]').forEach(b => b.onclick = () => { st.poolAdd.splice(+b.dataset.pldel, 1); save(); openSettings(); });
     q('#exp').onclick = () => exportSave(S);
     q('#clr').onclick = () => { clearCache(); toast('Cached squads cleared'); };
   });
 }
-function clearCache() { try { Object.keys(localStorage).filter(k => k.startsWith(CACHE_V)).forEach(k => localStorage.removeItem(k)); } catch (e) {} }
+function clearCache() { try { Object.keys(localStorage).filter(k => k.startsWith(CACHE_V) || k.startsWith(CACHE_N) || k === BAD_K || k === BADN_K).forEach(k => localStorage.removeItem(k)); } catch (e) {} }
 
 /* ---------- boot ---------- */
 render();

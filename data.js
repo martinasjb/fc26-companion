@@ -29,6 +29,13 @@ window.FC26_DATA = {
       teams: ["AJ Auxerre","AS Monaco","Angers SCO","FC Lorient","FC Metz","FC Nantes","LOSC Lille","Havre AC","OGC Nice","OL","OM","Paris FC","Paris SG","RC Lens","Stade Brestois 29","Stade Rennais FC","Strasbourg","Toulouse FC"]
     }
   },
+  // Extra clubs (beyond the leagues above) that CPU clubs and players can buy from.
+  // Players can add more under Squads & settings → Transfer pool.
+  poolExtra: ["SL Benfica","Sporting CP","FC Porto","SC Braga","Vitória SC","Ajax","PSV","Feyenoord","AZ","FC Twente","FC Utrecht","Celtic","Rangers","Aberdeen","Hearts","Hibernian","Galatasaray","Fenerbahçe","Beşiktaş","Trabzonspor","Club Brugge","KRC Genk","Al Nassr","Al Hilal","Al Ittihad","Al Ahli","Al Qadsiah","Al Shabab","Al Ettifaq","Al Taawoun","Inter Miami CF","LAFC","LA Galaxy","Columbus Crew","FC Cincinnati","Atlanta United","Sounders FC"],
+  // Every man rated at least this is added to the transfer pool, whatever club he's at.
+  eliteMin: 75,
+  // Nations swept to find them (EA's spellings; a wrong spelling is just skipped).
+  nations: ["England","Spain","France","Germany","Brazil","Argentina","Portugal","Italy","Netherlands","Belgium","Croatia","Uruguay","Colombia","Denmark","Norway","Sweden","Switzerland","Austria","Poland","Scotland","Wales","Republic of Ireland","Northern Ireland","Serbia","Czech Republic","Slovakia","Slovenia","Hungary","Ukraine","Turkey","Greece","Romania","Georgia","Albania","Bosnia and Herzegovina","Kosovo","North Macedonia","Montenegro","Iceland","Finland","Russia","Morocco","Algeria","Tunisia","Egypt","Senegal","Côte d'Ivoire","Ghana","Nigeria","Cameroon","Mali","Burkina Faso","Guinea","Gabon","Congo DR","Angola","Cape Verde Islands","Zambia","South Africa","Ecuador","Chile","Paraguay","Peru","Venezuela","Mexico","United States","Canada","Jamaica","Costa Rica","Panama","Honduras","Japan","Korea Republic","Australia","Iran","Saudi Arabia","Uzbekistan","New Zealand","Israel","Armenia","Luxembourg","Suriname","Curaçao","Guinea-Bissau","Equatorial Guinea","Benin","Togo","Mozambique","Zimbabwe","Kenya","Haiti","Bulgaria","Lithuania","Estonia","Latvia","Cyprus","Malta","Belarus","Moldova","Azerbaijan","Kazakhstan","Iraq","Syria","Jordan","Qatar","China PR","Indonesia","Philippines","Gambia","Sierra Leone","Libya","Madagascar","Comoros","Mauritania","Burundi","Central African Republic","Chad","Liberia","Sudan","Tanzania","Uganda","Bolivia","Cuba","Dominican Republic","El Salvador","Guatemala","Trinidad and Tobago","Grenada","Montserrat","Faroe Islands","Andorra","Liechtenstein","Gibraltar","San Marino"],
   presets: {
     superleague: {
       name: "European Super League",
